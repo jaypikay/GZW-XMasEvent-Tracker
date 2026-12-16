@@ -1,19 +1,33 @@
 #!/usr/bin/env python3
 """GZW Xmas 2026 community event tracker (Qt widget, Linux + Windows)."""
+
 import json
+from collections import deque
 import re
 import sys
+import time
 import urllib.request
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout,
-                               QLabel, QPushButton, QScrollArea, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
 
-URL = ("https://www.grayzonewarfare.com/api/community-events/xmas-2026"
-       "?environment=HeroicCloudProduction")
+URL = (
+    "https://www.grayzonewarfare.com/api/community-events/xmas-2026"
+    "?environment=HeroicCloudProduction"
+)
 REFRESH_MS = 10_000
+RATE_WINDOW_S = 300  # window used for the points/minute average
 
 FACTION_COLORS = {
     "Faction.Player.Alpha": "#4aa3df",
@@ -86,7 +100,8 @@ class TierCard(QFrame):
         text = "#f0f0f0" if reached else "#8a8d93"
         self.setStyleSheet(
             f"TierCard{{background:#1f2125;border:2px solid {accent};border-radius:8px;}}"
-            f"QLabel{{color:{text};background:transparent;}}")
+            f"QLabel{{color:{text};background:transparent;}}"
+        )
         lay = QVBoxLayout(self)
         head = QHBoxLayout()
         title = QLabel(f"<b>{tier_label(tier)}</b>")
@@ -99,12 +114,16 @@ class TierCard(QFrame):
         lay.addLayout(head)
         frac = total / tier["threshold"] if tier["threshold"] else 1
         lay.addWidget(Bar(frac, accent))
-        lay.addWidget(QLabel(
-            f"{fmt(min(total, tier['threshold']))} / {fmt(tier['threshold'])}"
-            f"  ({frac * 100:.2f}%)"))
+        lay.addWidget(
+            QLabel(
+                f"{fmt(min(total, tier['threshold']))} / {fmt(tier['threshold'])}"
+                f"  ({frac * 100:.2f}%)"
+            )
+        )
         rewards = ", ".join(
             (f"{r['count']}× " if r["count"] > 1 else "") + r["name"]
-            for r in tier.get("rewards", []))
+            for r in tier.get("rewards", [])
+        )
         rl = QLabel(rewards)
         rl.setWordWrap(True)
         rl.setStyleSheet(f"color:{text};font-size:11px;")
@@ -116,10 +135,13 @@ class Window(QWidget):
         super().__init__()
         self.setWindowTitle("GZW Xmas 2026")
         self.resize(460, 720)
-        self.setStyleSheet("QWidget{background:#16181b;color:#e6e6e6;}"
-                           "QPushButton{background:#2a2c31;border:1px solid #3a3d44;"
-                           "padding:4px 10px;border-radius:4px;}"
-                           "QScrollArea{border:none;}")
+        self.setStyleSheet(
+            "QWidget{background:#16181b;color:#e6e6e6;}"
+            "QPushButton{background:#2a2c31;border:1px solid #3a3d44;"
+            "padding:4px 10px;border-radius:4px;}"
+            "QScrollArea{border:none;}"
+        )
+        self.busy = False  # a request is in flight
         self.pool = QThreadPool.globalInstance()
         self.signals = Signals()
         self.signals.done.connect(self.render)
@@ -143,6 +165,12 @@ class Window(QWidget):
         self.total.setStyleSheet("font-size:26px;font-weight:bold;")
         root.addWidget(self.total)
 
+        self.rate = QLabel("– pts/min")
+        self.rate.setAlignment(Qt.AlignCenter)
+        self.rate.setStyleSheet("font-size:14px;color:#8a8d93;")
+        root.addWidget(self.rate)
+        self.samples = deque()  # (monotonic time, total points)
+
         self.body = QVBoxLayout()
         self.body.setAlignment(Qt.AlignTop)
         holder = QWidget()
@@ -162,10 +190,14 @@ class Window(QWidget):
         self.show()
 
     def refresh(self):
+        if self.busy:
+            return
+        self.busy = True
         self.status.setText("Updating…")
         self.pool.start(Job(self.signals))
 
     def error(self, msg):
+        self.busy = False
         self.status.setText(f"Error: {msg}")
 
     def clear(self):
@@ -174,18 +206,44 @@ class Window(QWidget):
             if w:
                 w.deleteLater()
 
+    def update_rate(self, total):
+        now = time.monotonic()
+        if self.samples and total < self.samples[-1][1]:
+            # Lower total: likely a transient glitch. Keep the last rate shown,
+            # and only treat it as a real counter reset if it persists.
+            self.dips = getattr(self, "dips", 0) + 1
+            if self.dips < 3:
+                return
+            self.samples.clear()
+        self.dips = 0
+        self.samples.append((now, total))
+        while len(self.samples) > 2 and now - self.samples[1][0] >= RATE_WINDOW_S:
+            self.samples.popleft()
+        t0, p0 = self.samples[0]
+        span = int(now - t0)
+        if now - t0 < 1 and not self.rate.text().startswith("–"):
+            return  # keep the previous rate rather than flashing 0.0
+        r = max(0.0, (total - p0) / (now - t0) * 60) if now - t0 >= 1 else 0.0
+        self.rate.setText(f"{r:,.1f} pts/min  (avg over {span // 60}m{span % 60:02d}s)")
+
     def render(self, d):
         from datetime import datetime
+
+        self.busy = False
+
         self.status.setText("Updated " + datetime.now().strftime("%H:%M:%S"))
         total = d["totalPoints"]
         self.total.setText(f"{fmt(total)} pts")
+        self.update_rate(total)
         self.clear()
         for i, t in enumerate(sorted(d["tiers"], key=lambda t: t["threshold"])):
             self.body.addWidget(TierCard(t, total, TIER_COLORS[i % len(TIER_COLORS)]))
 
         box = QFrame()
-        box.setStyleSheet("QFrame{background:#1f2125;border-radius:8px;}"
-                          "QLabel{background:transparent;}")
+        box.setStyleSheet(
+            "QFrame{background:#1f2125;border-radius:8px;}"
+            "QLabel{background:transparent;}"
+        )
         lay = QVBoxLayout(box)
         lay.addWidget(QLabel("<b>Contributions per faction</b>"))
         for f in sorted(d["factions"], key=lambda f: -f["percentage"]):
