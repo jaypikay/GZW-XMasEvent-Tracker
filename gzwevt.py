@@ -93,7 +93,7 @@ def tier_label(t):
 
 
 class TierCard(QFrame):
-    def __init__(self, tier, total, color):
+    def __init__(self, tier, total, color, collapsed=False, on_toggle=None):
         super().__init__()
         reached = tier["reached"] or total >= tier["threshold"]
         accent = color if reached else GRAY
@@ -104,6 +104,12 @@ class TierCard(QFrame):
         )
         lay = QVBoxLayout(self)
         head = QHBoxLayout()
+        arrow = QPushButton("▶" if collapsed else "▼")
+        arrow.setFlat(True)
+        arrow.setCursor(Qt.PointingHandCursor)
+        arrow.setFixedWidth(24)
+        arrow.setStyleSheet(f"color:{accent};border:none;")
+        head.addWidget(arrow)
         title = QLabel(f"<b>{tier_label(tier)}</b>")
         title.setStyleSheet(f"font-size:15px;color:{accent};")
         state = QLabel("UNLOCKED" if reached else "LOCKED")
@@ -112,9 +118,22 @@ class TierCard(QFrame):
         head.addStretch()
         head.addWidget(state)
         lay.addLayout(head)
+        details = QWidget()
+        dl = QVBoxLayout(details)
+        dl.setContentsMargins(0, 0, 0, 0)
+        details.setVisible(not collapsed)
+
+        def toggle():
+            hide = not details.isHidden()
+            details.setVisible(not hide)
+            arrow.setText("▶" if hide else "▼")
+            if on_toggle:
+                on_toggle(hide)
+
+        arrow.clicked.connect(toggle)
         frac = total / tier["threshold"] if tier["threshold"] else 1
-        lay.addWidget(Bar(frac, accent))
-        lay.addWidget(
+        dl.addWidget(Bar(frac, accent))
+        dl.addWidget(
             QLabel(
                 f"{fmt(min(total, tier['threshold']))} / {fmt(tier['threshold'])}"
                 f"  ({frac * 100:.2f}%)"
@@ -127,7 +146,8 @@ class TierCard(QFrame):
         rl = QLabel(rewards)
         rl.setWordWrap(True)
         rl.setStyleSheet(f"color:{text};font-size:11px;")
-        lay.addWidget(rl)
+        dl.addWidget(rl)
+        lay.addWidget(details)
 
 
 class Window(QWidget):
@@ -236,8 +256,26 @@ class Window(QWidget):
         self.total.setText(f"{fmt(total)} pts")
         self.update_rate(total)
         self.clear()
-        for i, t in enumerate(sorted(d["tiers"], key=lambda t: t["threshold"])):
-            self.body.addWidget(TierCard(t, total, TIER_COLORS[i % len(TIER_COLORS)]))
+        tiers = sorted(d["tiers"], key=lambda t: t["threshold"])
+        if not hasattr(self, "folds"):
+            self.folds = {}  # manual fold choices, kept across refreshes
+        tier1_done = bool(tiers) and (
+            tiers[0]["reached"] or total >= tiers[0]["threshold"]
+        )
+        for i, t in enumerate(tiers):
+            # Default: tier 1 open; tier 2 open once tier 1 is complete; rest folded.
+            default = i >= 2 or (i == 1 and not tier1_done)
+            key = t.get("id", i)
+            collapsed = self.folds.get(key, default)
+            self.body.addWidget(
+                TierCard(
+                    t,
+                    total,
+                    TIER_COLORS[i % len(TIER_COLORS)],
+                    collapsed,
+                    lambda c, key=key: self.folds.__setitem__(key, c),
+                )
+            )
 
         box = QFrame()
         box.setStyleSheet(
