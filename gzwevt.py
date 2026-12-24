@@ -132,6 +132,8 @@ class TierCard(QFrame):
 
         arrow.clicked.connect(toggle)
         frac = total / tier["threshold"] if tier["threshold"] else 1
+        if frac > 1.0:
+            frac = 1.0
         dl.addWidget(Bar(frac, accent))
         dl.addWidget(
             QLabel(
